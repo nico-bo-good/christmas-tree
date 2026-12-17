@@ -470,6 +470,13 @@ export function pulsePhoto(id) {
   if (o) o.highlightTarget = 1;
 }
 
+/** 导出当前场景画面：立即渲染一帧并返回 WebGL 画布（含圣诞树与照片，不含 DOM 题字） */
+export function captureSceneCanvas() {
+  if (!booted || !renderer) return null;
+  renderer.render(scene, camera);
+  return renderer.domElement;
+}
+
 /* ============================================================
    五、主循环
    ============================================================ */
