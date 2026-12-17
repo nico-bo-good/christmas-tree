@@ -1,7 +1,7 @@
 // ============================================================
 // app.js — MediaPipe 手势识别 + 全部 UI 交互
 // ============================================================
-import { bootScene, addPhoto, removePhoto, getScreenPhotos, highlightPhoto, pulsePhoto } from "./main.js";
+import { bootScene, addPhoto, removePhoto, getScreenPhotos, highlightPhoto, pulsePhoto, captureSceneCanvas } from "./main.js";
 import { HandLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
 import { gesture, photos, bus } from "./store.js";
 import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, resetRecognition, setPreviewMode, togglePreviewMode, config as learnConfig } from "./gesture-learn.js";
@@ -66,6 +66,7 @@ const els = {
   wishQuoteText: $("wish-quote-text"),
   wishQuoteEn: $("wish-quote-en"),
   cinemaBtn: $("cinema-btn"),
+  saveImageBtn: $("save-image-btn"),
   cinemaExit: $("cinema-exit"),
   welcomeCard: $("welcome-card"),
   welcomeClose: $("welcome-close"),
@@ -292,6 +293,250 @@ window.addEventListener("resize", () => {
   try { saved = localStorage.getItem(DEDICATION_KEY) ?? "亲爱的"; } catch (e) { /* 忽略 */ }
   applyDedication(saved);
 })();
+
+/* ============================================================
+   一·六、保存图片（导出 PNG：3D 树 + 照片 + 题字）与回忆持久化
+   ============================================================ */
+// 按宽度把题字换行，必要时缩小字号，最多 3 行
+function layoutLines(ctx, text, maxWidth, maxLines, fontOf, maxSize, minSize) {
+  let size = maxSize;
+  for (let guard = 0; guard < 60; guard++) {
+    ctx.font = fontOf(size);
+    const lines = [];
+    let cur = "";
+    for (const ch of [...text]) {
+      const test = cur + ch;
+      if (cur && ctx.measureText(test).width > maxWidth) { lines.push(cur); cur = ch; }
+      else cur = test;
+    }
+    if (cur) lines.push(cur);
+    if (lines.length <= maxLines || size <= minSize) {
+      if (lines.length > maxLines) {
+        const kept = lines.slice(0, maxLines);
+        kept[maxLines - 1] = kept[maxLines - 1].slice(0, -1) + "…";
+        return { lines: kept, size };
+      }
+      return { lines, size };
+    }
+    size = Math.max(minSize, size * 0.88);
+  }
+  return { lines: [text], size: minSize };
+}
+
+// 把页面上的题字牌用 2D canvas 画进图片（位置、配色与页面左侧保持一致）
+function drawDedicationToCanvas(ctx, W, H) {
+  const name = (els.dedicationName?.textContent || "").trim();
+  const foot = (els.dedicationFoot?.textContent || "").trim();
+  if (!name && !foot) return;
+  const u = W / 1280;                       // 以 1280 宽为设计基准等比缩放
+  const x = Math.round(W * 0.052);
+  const maxWidth = Math.min(Math.round(W * 0.36), Math.round(620 * u));
+  const labelSize = Math.max(12, Math.round(15 * u));
+  const toSize = Math.max(15, Math.round(23 * u));
+  const footSize = Math.max(11, Math.round(13 * u));
+  const serif = (s) => `500 ${s}px "Songti SC", "STSong", "SimSun", "Noto Serif SC", Georgia, serif`;
+  const sans = (s) => `500 ${s}px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
+
+  ctx.save();
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+
+  ctx.font = serif(toSize);
+  const toText = "To :";
+  const toW = ctx.measureText(toText + " ").width;
+
+  const maxNameSize = Math.max(18, Math.round(48 * u));
+  const minNameSize = Math.max(14, Math.round(16 * u));
+  let nameSize = maxNameSize;
+  let lines = [];
+  if (name) {
+    ({ lines, size: nameSize } = layoutLines(ctx, name, Math.max(80, maxWidth - toW), 3, serif, maxNameSize, minNameSize));
+  }
+  const lineH = Math.round(nameSize * 1.3);
+  const blockH =
+    Math.round(labelSize * 1.4) + Math.round(12 * u) +
+    (name ? lines.length * lineH : Math.round(toSize * 1.3)) +
+    Math.round(30 * u) + Math.round(footSize * 1.4);
+  let y = Math.round((H - blockH) / 2);
+
+  // For you · 只为你
+  ctx.fillStyle = "rgba(240, 214, 160, 0.85)";
+  ctx.font = sans(labelSize);
+  ctx.fillText("For you · 只为你", x, y);
+  y += Math.round(labelSize * 1.4) + Math.round(12 * u);
+
+  if (name) {
+    ctx.font = serif(toSize);
+    ctx.fillStyle = "rgba(255, 240, 208, 0.92)";
+    ctx.fillText(toText, x, y + Math.round((nameSize - toSize) * 0.5));
+    ctx.font = serif(nameSize);
+    ctx.fillStyle = "rgba(255, 246, 226, 0.98)";
+    ctx.shadowColor = "rgba(255, 214, 150, 0.35)";
+    ctx.shadowBlur = Math.round(18 * u);
+    lines.forEach((line, i) => {
+      ctx.fillText(line, i === 0 ? x + toW : x, y + i * lineH);
+    });
+    ctx.shadowBlur = 0;
+    y += lines.length * lineH;
+  } else {
+    y += Math.round(toSize * 1.3);
+  }
+
+  // 分隔线 + ✦
+  y += Math.round(6 * u);
+  ctx.strokeStyle = "rgba(240, 214, 160, 0.35)";
+  ctx.lineWidth = Math.max(1, u);
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + Math.round(150 * u), y);
+  ctx.stroke();
+  ctx.fillStyle = "rgba(240, 214, 160, 0.8)";
+  ctx.font = sans(Math.max(10, Math.round(12 * u)));
+  ctx.fillText("✦", x + Math.round(162 * u), y - Math.round(7 * u));
+  y += Math.round(30 * u);
+
+  if (foot) {
+    ctx.fillStyle = "rgba(220, 236, 232, 0.72)";
+    ctx.font = sans(footSize);
+    ctx.fillText(foot, x, y);
+  }
+  ctx.restore();
+}
+
+let exportingImage = false;
+function saveTreeImage() {
+  if (exportingImage) return;
+  const sceneCanvas = captureSceneCanvas();
+  if (!sceneCanvas) { showToast("场景还没准备好，先进去点亮圣诞树 ✦"); return; }
+  exportingImage = true;
+  els.saveImageBtn?.classList.add("is-busy");
+  try {
+    const W = sceneCanvas.width, H = sceneCanvas.height;
+    const out = document.createElement("canvas");
+    out.width = W;
+    out.height = H;
+    const ctx = out.getContext("2d");
+    ctx.fillStyle = "#030a10";
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(sceneCanvas, 0, 0, W, H);
+    drawDedicationToCanvas(ctx, W, H);
+    out.toBlob((blob) => {
+      exportingImage = false;
+      els.saveImageBtn?.classList.remove("is-busy");
+      if (!blob) { showToast("图片导出失败，请重试"); return; }
+      const d = new Date();
+      const p = (n) => String(n).padStart(2, "0");
+      const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `christmas-wish-${stamp}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      showToast("圣诞树图片已保存 ✦", 2600);
+    }, "image/png");
+  } catch (e) {
+    exportingImage = false;
+    els.saveImageBtn?.classList.remove("is-busy");
+    console.error("保存图片失败", e);
+    showToast("图片导出失败：" + (e.message || "未知错误"));
+  }
+}
+els.saveImageBtn?.addEventListener("click", saveTreeImage);
+
+/* ---- 回忆照片持久化：IndexedDB 存原图/链接，刷新、重开浏览器都还在 ---- */
+const PHOTO_DB_NAME = "xmas-tree-photos-v1";
+const PHOTO_STORE = "photos";
+const photoIdToDbKey = new Map();
+let photoDbPromise = null;
+let restoringPhotos = false;
+let photoPersistChain = Promise.resolve();
+
+function openPhotoDb() {
+  if (photoDbPromise) return photoDbPromise;
+  photoDbPromise = new Promise((resolve, reject) => {
+    if (!("indexedDB" in window)) { reject(new Error("IndexedDB 不可用")); return; }
+    const req = indexedDB.open(PHOTO_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PHOTO_STORE)) {
+        db.createObjectStore(PHOTO_STORE, { keyPath: "key", autoIncrement: true });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB 打开失败"));
+  }).catch((e) => { photoDbPromise = null; throw e; });
+  return photoDbPromise;
+}
+
+function idbReq(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB 操作失败"));
+  });
+}
+
+function queuePhotoTask(task) {
+  photoPersistChain = photoPersistChain.then(task).catch((e) => {
+    console.error("[photos] 本地保存失败", e);
+    if (/quota/i.test(String(e && e.name) + " " + String(e && e.message))) {
+      showToast("照片较大，浏览器存储空间不足，本次照片仅临时有效", 3800);
+    }
+  });
+}
+
+async function persistPhoto(rec) {
+  const db = await openPhotoDb();
+  const tx = db.transaction(PHOTO_STORE, "readwrite");
+  const store = tx.objectStore(PHOTO_STORE);
+  const key = await idbReq(store.add({ src: rec.src, caption: rec.caption || "圣诞回忆", createdAt: Date.now() }));
+  photoIdToDbKey.set(rec.id, key);
+}
+
+async function unpersistPhoto(runtimeId) {
+  const key = photoIdToDbKey.get(runtimeId);
+  photoIdToDbKey.delete(runtimeId);
+  if (key == null) return;
+  const db = await openPhotoDb();
+  const tx = db.transaction(PHOTO_STORE, "readwrite");
+  tx.objectStore(PHOTO_STORE).delete(key);
+}
+
+async function restorePhotos() {
+  let rows;
+  try {
+    const db = await openPhotoDb();
+    const tx = db.transaction(PHOTO_STORE, "readonly");
+    rows = await idbReq(tx.objectStore(PHOTO_STORE).getAll());
+  } catch (e) {
+    console.warn("[photos] 无法读取本地保存的照片", e);
+    return;
+  }
+  if (!Array.isArray(rows) || !rows.length) return;
+  rows.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  restoringPhotos = true;
+  try {
+    for (const row of rows) {
+      if (!row || !row.src) continue;
+      const rec = addPhoto(row.src, row.caption || "圣诞回忆");
+      photoIdToDbKey.set(rec.id, row.key);
+    }
+  } finally {
+    restoringPhotos = false;
+  }
+  console.log(`✅ 已恢复 ${photoIdToDbKey.size} 张本地保存的照片`);
+}
+
+bus.on("photo:added", (rec) => {
+  if (restoringPhotos || !rec) return;
+  queuePhotoTask(() => persistPhoto(rec));
+});
+bus.on("photo:removed", (id) => {
+  queuePhotoTask(() => unpersistPhoto(id));
+});
+restorePhotos();
 
 /* ============================================================
    二、加载手部模型
